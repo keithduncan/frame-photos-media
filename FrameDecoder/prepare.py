@@ -65,13 +65,9 @@ update(media / "decode.rs", """        if self.paired.is_some() {
             n.dec.share_frames();
         }""")
 update(media / "v4l2.rs", "            let lend = if share { MAX_LENT } else { 0 };",
-       """            // The Frame Photos shared Q10C adapter has two capture surfaces
-            // per reordered picture. Leave space for four queued eye pairs.
-            let lend = if share {
-                MAX_LENT + if matches!(layout, Layout::Q10c(_)) { 8 } else { 0 }
-            } else {
-                0
-            };""")
+       """            // Frame Photos borrows both capture buffers for each reordered
+            // stereo picture, plus the displayed pair and its successor.
+            let lend = if share { MAX_LENT + 8 } else { 0 };""")
 update(media / "frame.rs", "    pub fn shared(&self) -> Option<&SharedPicture> {",
        """    pub fn shared_right(&self) -> Option<&SharedPicture> {
         // The shared stereo adapter stores the right Lent in AVFrame::buf[1].
