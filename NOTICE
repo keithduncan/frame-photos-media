@@ -1,0 +1,6 @@
+Frame Photos media helper
+Copyright 2026 Keith Duncan
+
+This project uses FramePlayerX, copyright 2026 remotesojourner, under the Apache License, Version 2.0. FramePlayerX is based on FramePlayer, copyright 2026 yellkell, which FramePlayerX uses under the Apache License, Version 2.0. The build includes the upstream notices in the packaged hardware/NOTICES.txt.
+
+The FFmpeg libraries and frontend code retain their LGPL terms. See the release source archive and the packaged notices for details.

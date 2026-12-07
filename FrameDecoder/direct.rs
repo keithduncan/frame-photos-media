@@ -1,0 +1,209 @@
+//! In-process V4L2 reader used by the optional Vulkan texture bridge.
+
+use crate::movie::Movie;
+use fp_media::frame::{Matrix, PixelLayout, SharedPicture, VideoFrame};
+use fp_media::frame_photos::StereoDecoder;
+use std::ffi::{CStr, c_char};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+
+pub struct Reader {
+    stop: Arc<AtomicBool>,
+    demand: mpsc::SyncSender<()>,
+    frames: mpsc::Receiver<Option<VideoFrame>>,
+    requested: bool,
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
+#[repr(C)]
+pub struct Surface {
+    descriptor: i32,
+    stride: u32,
+    rows: u32,
+    capacity: u64,
+    chroma_offset: u64,
+    id: u64,
+}
+
+impl From<&SharedPicture> for Surface {
+    fn from(frame: &SharedPicture) -> Self {
+        Self {
+            descriptor: frame.fd,
+            stride: frame.stride,
+            rows: frame.rows,
+            capacity: frame.len as u64,
+            chroma_offset: frame.uv_offset as u64,
+            id: frame.buffer,
+        }
+    }
+}
+
+#[repr(C)]
+pub struct Picture {
+    handle: *mut VideoFrame,
+    pts: f64,
+    width: u32,
+    height: u32,
+    left: Surface,
+    right: Surface,
+}
+
+/// Starts decoding on a worker. A null return is an invalid setup request.
+///
+/// # Safety
+/// `token` must point to a readable, null-terminated C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn frame_gpu_reader_open(
+    port: u16,
+    length: u64,
+    token: *const c_char,
+    track: i32,
+    start: f64,
+    end: f64,
+) -> *mut Reader {
+    if token.is_null() || !start.is_finite() || start < 0.0 || !end.is_finite() || start >= end {
+        return std::ptr::null_mut();
+    }
+    let Ok(token) = (unsafe { CStr::from_ptr(token) }).to_str() else {
+        return std::ptr::null_mut();
+    };
+    let Ok(movie) = Movie::new(port, length, token) else {
+        return std::ptr::null_mut();
+    };
+    let (demand, requests) = mpsc::sync_channel(1);
+    let (decoded, frames) = mpsc::sync_channel(1);
+    let stop = Arc::new(AtomicBool::new(false));
+    let interrupted = Arc::clone(&stop);
+    let diagnostics = std::env::var_os("FRAME_PHOTOS_GPU_DIAGNOSTICS").is_some();
+    let worker = std::thread::Builder::new()
+        .name("spatial hardware decoder".into())
+        .spawn(move || {
+            let mut reader = match StereoDecoder::with_buffers(
+                Arc::new(movie),
+                usize::try_from(track).ok(),
+                start,
+                Arc::clone(&interrupted),
+                true,
+            ) {
+                Ok(reader) => reader,
+                Err(error) => {
+                    if diagnostics {
+                        eprintln!("Direct video initialisation: {error:#}");
+                    }
+                    return;
+                }
+            };
+            // The displayed pair already borrows two capture surfaces. Decode only
+            // when the renderer can accept another pair, leaving room for V4L2's
+            // reference and reorder buffers.
+            while requests.recv().is_ok() && !interrupted.load(Ordering::Acquire) {
+                match reader.next_frame() {
+                    Ok(Some(frame)) if frame.pts < end => {
+                        if frame.shared().is_none()
+                            || frame.shared_right().is_none()
+                            || frame.layout != PixelLayout::Nv12
+                            || frame.color.matrix != Matrix::Bt709
+                            || frame.color.full_range
+                        {
+                            if diagnostics {
+                                eprintln!(
+                                    "Direct video frame at {:.3}: incompatible capture surface",
+                                    frame.pts
+                                );
+                            }
+                            return;
+                        }
+                        if decoded.send(Some(frame)).is_err() {
+                            return;
+                        }
+                    }
+                    Ok(_) => {
+                        let _ = decoded.send(None);
+                        return;
+                    }
+                    Err(error) => {
+                        if diagnostics {
+                            eprintln!("Direct video decoding: {error:#}");
+                        }
+                        return;
+                    }
+                }
+            }
+        });
+    if worker.is_err() {
+        return std::ptr::null_mut();
+    }
+    Box::into_raw(Box::new(Reader {
+        stop,
+        demand,
+        frames,
+        requested: false,
+    }))
+}
+
+/// Returns 1 for a frame, 0 while waiting, 2 at end of stream, or -1 on error.
+///
+/// # Safety
+/// A non-null reader belongs to the caller, which must supply writable output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn frame_gpu_reader_next(reader: *mut Reader, out: *mut Picture) -> i32 {
+    let Some(reader) = (unsafe { reader.as_mut() }) else {
+        return -1;
+    };
+    if out.is_null() {
+        return -1;
+    }
+    match reader.frames.try_recv() {
+        Ok(Some(frame)) => {
+            reader.requested = false;
+            let left = Surface::from(frame.shared().unwrap());
+            let right = Surface::from(frame.shared_right().unwrap());
+            let picture = Picture {
+                pts: frame.pts,
+                width: frame.width / 2,
+                height: frame.height,
+                left,
+                right,
+                handle: Box::into_raw(Box::new(frame)),
+            };
+            // SAFETY: the caller supplies a writable output, which now owns the frame.
+            unsafe { out.write(picture) };
+            1
+        }
+        Ok(None) => 2,
+        Err(mpsc::TryRecvError::Empty) if reader.requested => 0,
+        Err(mpsc::TryRecvError::Empty) => {
+            if reader.demand.try_send(()).is_err() {
+                return -1;
+            }
+            reader.requested = true;
+            0
+        }
+        Err(mpsc::TryRecvError::Disconnected) => -1,
+    }
+}
+
+/// # Safety
+/// A non-null reader came from `frame_gpu_reader_open` and is released once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn frame_gpu_reader_close(reader: *mut Reader) {
+    if !reader.is_null() {
+        // SAFETY: caller transfers the owned pointer.
+        drop(unsafe { Box::from_raw(reader) });
+    }
+}
+
+/// # Safety
+/// A non-null frame came from `frame_gpu_reader_next` and is released once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn frame_gpu_picture_release(handle: *mut VideoFrame) {
+    if !handle.is_null() {
+        // SAFETY: caller transfers the owned pointer after GPU usage ends.
+        drop(unsafe { Box::from_raw(handle) });
+    }
+}

@@ -1,0 +1,155 @@
+//! Adapter from the FramePlayerX packet decoder to Frame Photos' media clock.
+
+use crate::decode::{Decoder, Frame, HwDecode, Packet};
+use crate::frame::{FrameConverter, VideoFrame};
+use crate::input::Input;
+use crate::{Error, Result};
+use fp_core::ByteSource;
+use std::sync::{Arc, atomic::AtomicBool};
+
+pub struct StereoDecoder {
+    input: Input,
+    index: usize,
+    decoder: Decoder,
+    frame: Frame,
+    converter: FrameConverter,
+    packet: Packet,
+    pending: bool,
+    draining: bool,
+    drained: bool,
+    position: f64,
+}
+
+impl StereoDecoder {
+    pub fn open(source: Arc<dyn ByteSource>, index: Option<usize>, position: f64) -> Result<Self> {
+        Self::with_buffers(
+            source,
+            index,
+            position,
+            Arc::new(AtomicBool::new(false)),
+            false,
+        )
+    }
+
+    pub fn with_buffers(
+        source: Arc<dyn ByteSource>,
+        index: Option<usize>,
+        position: f64,
+        interrupted: Arc<AtomicBool>,
+        shared: bool,
+    ) -> Result<Self> {
+        let mut input = Input::open(source, "movie.mov", Arc::clone(&interrupted))?;
+        let index = index
+            .or_else(|| input.best_stream(fp_ffmpeg_sys::AVMEDIA_TYPE_VIDEO))
+            .ok_or(Error::NoStream("video"))?;
+        if index >= input.streams().len() || !crate::mv_hevc::stream(&input, index) {
+            return Err(Error::Unsupported(
+                "Expected a tagged MV-HEVC stream".into(),
+            ));
+        }
+        if position > 0.0 {
+            input.seek(position)?;
+        }
+        // The renderer can unpack the Frame's 10-bit Q10C capture buffers.
+        crate::decode::set_hevc_10bit_hardware(true);
+        crate::decode::set_shared_frames(shared);
+        let mut decoder = Decoder::open(&input, index, HwDecode::Auto)?;
+        decoder.set_interrupt(interrupted);
+        if shared {
+            decoder.share_frames();
+        }
+        let result = Self {
+            input,
+            index,
+            decoder,
+            frame: Frame::new(),
+            converter: FrameConverter::default(),
+            packet: Packet::new(),
+            pending: false,
+            draining: false,
+            drained: false,
+            position,
+        };
+        result.require_hardware()?;
+        Ok(result)
+    }
+
+    fn require_hardware(&self) -> Result<()> {
+        if self.decoder.hardware {
+            return Ok(());
+        }
+        Err(Error::Unsupported(
+            self.decoder
+                .hardware_error
+                .clone()
+                .unwrap_or_else(|| format!("{} is unavailable in hardware", self.decoder.name)),
+        ))
+    }
+
+    pub fn next_frame(&mut self) -> Result<Option<VideoFrame>> {
+        loop {
+            if !self.pending && !self.draining {
+                while self.input.read(self.packet.as_ptr())? {
+                    if self.packet.stream_index() == self.index {
+                        self.pending = true;
+                        break;
+                    }
+                    self.packet.unref();
+                }
+                self.draining = !self.pending;
+            }
+            if self.pending && self.decoder.send(self.packet.as_ptr())? {
+                self.pending = false;
+                self.packet.unref();
+            }
+            if self.draining && !self.drained && self.decoder.send(std::ptr::null())? {
+                self.drained = true;
+            }
+            let received = self.decoder.receive(&mut self.frame)?;
+            // The upstream decoder can switch to software mid-stream. Let
+            // Frame Photos resume through its own software decoder in that case.
+            self.require_hardware()?;
+            match received {
+                Some(true) => {
+                    let pts = self
+                        .decoder
+                        .frame_time(&self.frame)
+                        .filter(|time| time.is_finite())
+                        .ok_or_else(|| {
+                            Error::Unsupported("Missing presentation timestamp".into())
+                        })?;
+                    if pts + 0.000_001 >= self.position {
+                        let frame = self.converter.convert(self.frame.take_raw(), pts, 0.0, 0)?;
+                        return Ok(Some(frame));
+                    }
+                }
+                Some(false) => return Ok(None),
+                None => {}
+            }
+        }
+    }
+}
+
+/// Retains both loaned V4L2 buffers rather than copying or repacking the eyes.
+pub(crate) unsafe fn pair_shared(
+    out: *mut fp_ffmpeg_sys::AVFrame,
+    left: *const fp_ffmpeg_sys::AVFrame,
+    right: *const fp_ffmpeg_sys::AVFrame,
+) -> Result<()> {
+    use fp_ffmpeg_sys as ff;
+    // SAFETY: the stereo decoder passes valid frames of the same size/format.
+    unsafe {
+        if left == right || (*left).buf[0].is_null() || (*right).buf[0].is_null() {
+            return Err(Error::Unsupported("Missing shared stereo view".into()));
+        }
+        ff::av_frame_unref(out);
+        crate::check(ff::av_frame_ref(out, left), "shared left eye")?;
+        (*out).buf[1] = ff::av_buffer_ref((*right).buf[0]);
+        if (*out).buf[1].is_null() {
+            ff::av_frame_unref(out);
+            return Err(Error::Unsupported("Could not retain the right eye".into()));
+        }
+        (*out).width *= 2;
+    }
+    Ok(())
+}

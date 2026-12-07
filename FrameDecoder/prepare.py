@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Prepare the small FramePlayerX workspace used by the headset decoder."""
+
+from pathlib import Path
+import sys
+from zipfile import ZipFile
+
+sources, workspace, release, output = map(Path, sys.argv[1:])
+workspace.mkdir(parents=True, exist_ok=True)
+output.mkdir(parents=True, exist_ok=True)
+
+def update(path, before, after):
+    contents = path.read_text()
+    if contents.count(before) != 1:
+        raise ValueError(f"Unexpected upstream source in {path.name}")
+    path.write_text(contents.replace(before, after))
+
+update(workspace / "Cargo.toml", 'members = ["crates/*"]',
+       'members = ["crates/fp-core", "crates/fp-ffmpeg-sys", "crates/fp-media", "crates/fp-render", "decoder"]')
+decoder = workspace / "decoder"
+(decoder / "src").mkdir(parents=True, exist_ok=True)
+(decoder / "Cargo.toml").write_bytes((sources / "Cargo.toml").read_bytes())
+(decoder / "src/main.rs").unlink(missing_ok=True)
+for name in ("lib.rs", "hardware.rs", "movie.rs", "direct.rs"):
+    (decoder / "src" / name).write_bytes((sources / name).read_bytes())
+update(workspace / "crates/fp-ffmpeg-sys/build.rs", '        "ass",\n', "")
+media = workspace / "crates/fp-media/src"
+render = workspace / "crates/fp-render/src"
+with (media / "lib.rs").open("a") as file:
+    file.write("\npub mod frame_photos;\n")
+with (render / "lib.rs").open("a") as file:
+    file.write("\npub mod frame_photos;\n")
+(media / "frame_photos.rs").write_bytes((sources / "media.rs").read_bytes())
+(render / "frame_photos.rs").write_bytes((sources / "q10c.rs").read_bytes())
+update(media / "mv_hevc.rs", "let second = second.as_ref().unwrap_or(&base);",
+       'let second = second.as_ref().ok_or_else(|| crate::Error::Unsupported("Missing second view".into()))?;')
+update(media / "mv_hevc.rs", """let right = if (l.width, l.height, l.format) == (r.width, r.height, r.format) {
+            right
+        } else {
+            left
+        };""", """if (l.width, l.height, l.format) != (r.width, r.height, r.format) {
+            return Err(crate::Error::Unsupported("Mismatched stereo views".into()));
+        }""")
+update(media / "mv_hevc.rs", "        if l.format == crate::frame::PIX_FMT_Q10C {",
+       """        if l.format == crate::frame::PIX_FMT_SHARED {
+            return crate::frame_photos::pair_shared(out.as_ptr(), left.as_ptr(), right.as_ptr());
+        }
+        if l.format == crate::frame::PIX_FMT_Q10C {""")
+update(media / "decode.rs", """        if self.paired.is_some() {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(n) = self.native.as_mut() {
+            n.dec.share_frames();
+        }""", """        if let Some(p) = self.paired.as_mut() {
+            p.inner().share_frames();
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(n) = self.native.as_mut() {
+            n.dec.share_frames();
+        }""")
+update(media / "frame.rs", "    pub fn shared(&self) -> Option<&SharedPicture> {",
+       """    pub fn shared_right(&self) -> Option<&SharedPicture> {
+        // The shared stereo adapter stores the right Lent in AVFrame::buf[1].
+        let frame = unsafe { self.frame.as_ref() }?;
+        lent(frame)?;
+        let entry = unsafe { frame.buf[1].as_ref() }?;
+        let right = unsafe { (entry.data as *const Lent).as_ref() }?;
+        Some(&right.picture)
+    }
+
+    pub fn shared(&self) -> Option<&SharedPicture> {""")
+update(render / "video.rs", "let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE;",
+       "let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC;")
+
+with ZipFile(release) as archive:
+    sections = [
+        "Steam Frame media helper",
+        "Uses decoder and rendering code from FramePlayerX v0.22.0.\n"
+        "https://github.com/remotesojourner/frameplayerx/tree/v0.22.0\n"
+        "The hardware directory holds replaceable FFmpeg libraries built from the pinned source. "
+        "The helper and Vulkan bridge use the same in-process media module.",
+        "Frame Photos media helper licence\n\n" + (sources / "LICENSE").read_text().strip(),
+    ]
+    for filename in ("NOTICE", "LICENSE"):
+        sections.append(archive.read(f"frameplayerx/{filename}").decode().strip())
+    for filename in ("rust-crates.txt", "rust-crates-extra.txt"):
+        sections.append(archive.read(f"frameplayerx/licenses/{filename}").decode().strip())
+    (output / "NOTICES.txt").write_text("\n\n".join(sections) + "\n", encoding="utf-8")
