@@ -7,7 +7,7 @@ use crate::{Error, Result};
 use fp_core::ByteSource;
 use std::sync::{Arc, atomic::AtomicBool};
 
-pub struct StereoDecoder {
+pub struct MovieDecoder {
     input: Input,
     index: usize,
     decoder: Decoder,
@@ -20,14 +20,20 @@ pub struct StereoDecoder {
     position: f64,
 }
 
-impl StereoDecoder {
-    pub fn open(source: Arc<dyn ByteSource>, index: Option<usize>, position: f64) -> Result<Self> {
+impl MovieDecoder {
+    pub fn open(
+        source: Arc<dyn ByteSource>,
+        index: Option<usize>,
+        position: f64,
+        stereo: bool,
+    ) -> Result<Self> {
         Self::with_buffers(
             source,
             index,
             position,
             Arc::new(AtomicBool::new(false)),
             false,
+            stereo,
         )
     }
 
@@ -37,15 +43,34 @@ impl StereoDecoder {
         position: f64,
         interrupted: Arc<AtomicBool>,
         shared: bool,
+        stereo: bool,
     ) -> Result<Self> {
         let mut input = Input::open(source, "movie.mov", Arc::clone(&interrupted))?;
         let index = index
             .or_else(|| input.best_stream(fp_ffmpeg_sys::AVMEDIA_TYPE_VIDEO))
             .ok_or(Error::NoStream("video"))?;
-        if index >= input.streams().len() || !crate::mv_hevc::stream(&input, index) {
+        let stream = *input.streams().get(index).ok_or(Error::NoStream("video"))?;
+        let multiview = crate::mv_hevc::stream(&input, index);
+        if stereo && !multiview {
             return Err(Error::Unsupported(
                 "Expected a tagged MV-HEVC stream".into(),
             ));
+        }
+        if !stereo {
+            // SAFETY: the selected stream belongs to the open input.
+            let codec = unsafe { (*(*stream).codecpar).codec_id };
+            if multiview
+                || !matches!(
+                    codec,
+                    fp_ffmpeg_sys::AV_CODEC_ID_H264
+                        | fp_ffmpeg_sys::AV_CODEC_ID_HEVC
+                        | fp_ffmpeg_sys::AV_CODEC_ID_AV1
+                )
+            {
+                return Err(Error::Unsupported(
+                    "Expected an AVC, HEVC or AV1 mono stream".into(),
+                ));
+            }
         }
         if position > 0.0 {
             input.seek(position)?;

@@ -1,7 +1,7 @@
 use crate::movie::Movie;
 use fp_ffmpeg_sys as ff;
 use fp_media::frame::{ColorInfo, Matrix, PixelLayout, VideoFrame};
-use fp_media::frame_photos::StereoDecoder;
+use fp_media::frame_photos::MovieDecoder;
 use fp_render::frame_photos::LinearStereo;
 use std::error::Error;
 use std::io::{self, BufRead, BufWriter, Read, Write};
@@ -17,17 +17,19 @@ struct Scale {
     key: Option<(u32, u32, ff::AVPixelFormat, ColorInfo)>,
     width: i32,
     height: i32,
+    eyes: u32,
     image: Vec<u8>,
 }
 
 impl Scale {
-    fn new(width: i32, height: i32) -> Result<Self> {
-        if !(4..=16384).contains(&width)
+    fn new(width: i32, height: i32, stereo: bool) -> Result<Self> {
+        let eyes = if stereo { 2 } else { 1 };
+        if !(2..=16384).contains(&width)
             || !(2..=8192).contains(&height)
-            || width % 4 != 0
+            || width % (2 * eyes as i32) != 0
             || height % 2 != 0
         {
-            return Err("Invalid stereo output dimensions".into());
+            return Err("Invalid video output dimensions".into());
         }
         let pixels = width as usize * height as usize;
         Ok(Self {
@@ -35,6 +37,7 @@ impl Scale {
             key: None,
             width,
             height,
+            eyes,
             image: vec![0; pixels * 3 / 2 + 64],
         })
     }
@@ -47,8 +50,8 @@ impl Scale {
         strides: Strides,
         sample_bytes: u32,
     ) -> Result<&[u8]> {
-        if frame.width % 4 != 0 || frame.height % 2 != 0 {
-            return Err("Unaligned dimensions for stereo conversion".into());
+        if frame.width % (2 * self.eyes) != 0 || frame.height % 2 != 0 {
+            return Err("Unaligned dimensions for video conversion".into());
         }
         if frame.width as i32 == self.width
             && frame.height as i32 == self.height
@@ -86,15 +89,15 @@ impl Scale {
         }
         let key = (frame.width, frame.height, format, frame.color);
         // SAFETY: the caller supplies valid pictures and strides for the declared
-        // format. The output allocation holds two NV12 views at the requested size.
+        // format. The output allocation holds NV12 views at the requested size.
         unsafe {
             if self.key != Some(key) {
                 self.context = ff::sws_getCachedContext(
                     self.context,
-                    (frame.width / 2) as i32,
+                    (frame.width / self.eyes) as i32,
                     frame.height as i32,
                     format,
-                    self.width / 2,
+                    self.width / self.eyes as i32,
                     self.height,
                     ff::AV_PIX_FMT_NV12,
                     ff::SWS_BICUBIC as i32,
@@ -126,8 +129,8 @@ impl Scale {
                 self.key = Some(key);
             }
             let pixels = self.width as usize * self.height as usize;
-            for eye in 0..2 {
-                let input_offset = (eye * frame.width / 2 * sample_bytes) as usize;
+            for eye in 0..self.eyes {
+                let input_offset = (eye * frame.width / self.eyes * sample_bytes) as usize;
                 let chroma_offset = if format == ff::AV_PIX_FMT_YUV420P {
                     input_offset / 2
                 } else {
@@ -143,7 +146,7 @@ impl Scale {
                     },
                     std::ptr::null(),
                 ];
-                let output_offset = eye as usize * self.width as usize / 2;
+                let output_offset = eye as usize * self.width as usize / self.eyes as usize;
                 let output = [
                     self.image.as_mut_ptr().add(output_offset),
                     self.image.as_mut_ptr().add(pixels + output_offset),
@@ -160,7 +163,7 @@ impl Scale {
                     [self.width, self.width, 0, 0].as_ptr(),
                 ) != self.height
                 {
-                    return Err("Incomplete NV12 stereo frame".into());
+                    return Err("Incomplete NV12 frame".into());
                 }
             }
             Ok(&self.image[..pixels * 3 / 2])
@@ -176,19 +179,24 @@ impl Drop for Scale {
 }
 
 pub fn run(arguments: &[&str]) -> Result<()> {
-    let [port, length, track, position, width, height] = arguments else {
+    let [port, length, track, position, width, height, mode @ ..] = arguments else {
         return Err("Expected movie port, length, track, time and output dimensions".into());
+    };
+    let stereo = match mode {
+        [] | ["stereo"] => true,
+        ["mono"] => false,
+        _ => return Err("Expected mono or stereo video layout".into()),
     };
     let mut bearer = String::new();
     io::stdin().lock().take(128).read_line(&mut bearer)?;
     let movie = Movie::new(port.parse()?, length.parse()?, bearer.trim_end())?;
-    let mut scale = Scale::new(width.parse()?, height.parse()?)?;
+    let mut scale = Scale::new(width.parse()?, height.parse()?, stereo)?;
     let track = if *track == "-" {
         None
     } else {
         Some(track.parse()?)
     };
-    let mut decoder = StereoDecoder::open(Arc::new(movie), track, position.parse()?)?;
+    let mut decoder = MovieDecoder::open(Arc::new(movie), track, position.parse()?, stereo)?;
     let mut linear = None;
     let mut output = BufWriter::with_capacity(64 * 1024, io::stdout().lock());
     while let Some(frame) = decoder.next_frame()? {

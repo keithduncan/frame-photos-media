@@ -15,12 +15,12 @@ typedef struct {
 typedef struct {
     void *handle;
     double pts;
-    uint32_t width, height, depth;
+    uint32_t width, height, depth, eyes;
     FrameSurface left, right;
 } FramePicture;
 
 FrameReader *frame_gpu_reader_open(uint16_t port, uint64_t length, const char *token,
-                                  int32_t track, double start, double end, int32_t hdr);
+                                  int32_t track, double start, double end, int32_t mode);
 int32_t frame_gpu_reader_next(FrameReader *reader, FramePicture *picture);
 void frame_gpu_reader_close(FrameReader *reader);
 void frame_gpu_picture_release(void *handle);

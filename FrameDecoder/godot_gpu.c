@@ -129,11 +129,12 @@ static int64_t call(Video *video, Operation operation, const GDExtensionConstVar
         case OPEN: {
             char token[44];
             int64_t port = int_arg(args[0]), length = int_arg(args[1]), track = int_arg(args[3]);
+            int64_t mode = int_arg(args[6]);
             if (video->reader || port <= 0 || port > 65535 || length <= 0 ||
-                    track < -1 || track > INT32_MAX || !token_arg(args[2], token))
+                    track < -1 || track > INT32_MAX || mode < 0 || mode > 2 || !token_arg(args[2], token))
                 return 0;
             video->reader = frame_gpu_reader_open((uint16_t)port, (uint64_t)length, token, (int32_t)track,
-                float_arg(args[4]), float_arg(args[5]), int_arg(args[6]) != 0);
+                float_arg(args[4]), float_arg(args[5]), (int32_t)mode);
             return video->reader != NULL;
         }
         case PEEK:

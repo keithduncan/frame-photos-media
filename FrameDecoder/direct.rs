@@ -2,7 +2,7 @@
 
 use crate::movie::Movie;
 use fp_media::frame::{Matrix, PixelLayout, SharedPicture, VideoFrame};
-use fp_media::frame_photos::StereoDecoder;
+use fp_media::frame_photos::MovieDecoder;
 use fp_render::frame_photos_gpu::{StereoUnpacker, VulkanHandles};
 use std::ffi::{CStr, c_char};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,6 +13,7 @@ pub struct Reader {
     demand: mpsc::SyncSender<()>,
     frames: mpsc::Receiver<Option<VideoFrame>>,
     requested: bool,
+    stereo: bool,
 }
 
 impl Drop for Reader {
@@ -51,6 +52,7 @@ pub struct Picture {
     width: u32,
     height: u32,
     depth: u32,
+    eyes: u32,
     left: Surface,
     right: Surface,
 }
@@ -67,8 +69,14 @@ pub unsafe extern "C" fn frame_gpu_reader_open(
     track: i32,
     start: f64,
     end: f64,
-    hdr: i32,
+    mode: i32,
 ) -> *mut Reader {
+    let (hdr, stereo) = match mode {
+        0 => (false, true),
+        1 => (true, true),
+        2 => (false, false),
+        _ => return std::ptr::null_mut(),
+    };
     if token.is_null() || !start.is_finite() || start < 0.0 || !end.is_finite() || start >= end {
         return std::ptr::null_mut();
     }
@@ -84,14 +92,15 @@ pub unsafe extern "C" fn frame_gpu_reader_open(
     let interrupted = Arc::clone(&stop);
     let diagnostics = std::env::var_os("FRAME_PHOTOS_GPU_DIAGNOSTICS").is_some();
     let worker = std::thread::Builder::new()
-        .name("spatial hardware decoder".into())
+        .name("video hardware decoder".into())
         .spawn(move || {
-            let mut reader = match StereoDecoder::with_buffers(
+            let mut reader = match MovieDecoder::with_buffers(
                 Arc::new(movie),
                 usize::try_from(track).ok(),
                 start,
                 Arc::clone(&interrupted),
                 true,
+                stereo,
             ) {
                 Ok(reader) => reader,
                 Err(error) => {
@@ -101,21 +110,20 @@ pub unsafe extern "C" fn frame_gpu_reader_open(
                     return;
                 }
             };
-            // The displayed pair already borrows two capture surfaces. Decode only
-            // when the renderer can accept another pair, leaving room for V4L2's
+            // Decode on demand so displayed frames leave V4L2 room for its
             // reference and reorder buffers.
             while requests.recv().is_ok() && !interrupted.load(Ordering::Acquire) {
                 match reader.next_frame() {
                     Ok(Some(frame)) if frame.pts < end => {
                         let compatible = match frame.layout {
-                            PixelLayout::Nv12 => hdr == 0,
-                            PixelLayout::Q10c => true,
+                            PixelLayout::Nv12 => !hdr,
+                            PixelLayout::Q10c => stereo,
                             _ => false,
                         };
                         if !compatible
                             || frame.shared().is_none()
-                            || frame.shared_right().is_none()
-                            || (hdr == 0
+                            || (stereo && frame.shared_right().is_none())
+                            || (!hdr
                                 && (frame.color.matrix != Matrix::Bt709 || frame.color.full_range))
                         {
                             if diagnostics {
@@ -151,6 +159,7 @@ pub unsafe extern "C" fn frame_gpu_reader_open(
         demand,
         frames,
         requested: false,
+        stereo,
     }))
 }
 
@@ -170,16 +179,22 @@ pub unsafe extern "C" fn frame_gpu_reader_next(reader: *mut Reader, out: *mut Pi
         Ok(Some(frame)) => {
             reader.requested = false;
             let left = Surface::from(frame.shared().unwrap());
-            let right = Surface::from(frame.shared_right().unwrap());
+            let right = if reader.stereo {
+                Surface::from(frame.shared_right().unwrap())
+            } else {
+                Surface::from(frame.shared().unwrap())
+            };
+            let eyes = if reader.stereo { 2 } else { 1 };
             let picture = Picture {
                 pts: frame.pts,
-                width: frame.width / 2,
+                width: frame.width / eyes,
                 height: frame.height,
                 depth: if frame.layout == PixelLayout::Q10c {
                     10
                 } else {
                     8
                 },
+                eyes,
                 left,
                 right,
                 handle: Box::into_raw(Box::new(frame)),

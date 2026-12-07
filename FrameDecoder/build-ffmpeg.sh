@@ -94,7 +94,7 @@ done
     printf 'SHA-256 %s\n' "$checksum"
     printf 'Build recipe: FrameDecoder/build-ffmpeg.sh and FrameDecoder/fftools.mk\n'
     printf 'Source patch: FrameDecoder/ffmpeg-%s-zig-sysctl.patch\n' "$version"
-    printf '%s\n' 'Corresponding source: https://github.com/keithduncan/frame-photos-media/releases/tag/v0.1.2'
+    printf '%s\n' 'Corresponding source: https://github.com/keithduncan/frame-photos-media/releases/tag/v0.1.3'
     printf 'The media module dynamically links these replaceable libraries.\n'
     printf 'The helper embeds the unmodified LGPL frontend objects with isolated entry points.\n\n'
     cat "$work/$base/COPYING.LGPLv2.1"

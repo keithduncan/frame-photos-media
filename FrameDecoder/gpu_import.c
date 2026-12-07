@@ -291,10 +291,11 @@ static int switch_picture(FrameImporter *self, Import *const next[2],
 }
 
 int frame_importer_present(FrameImporter *self, const FramePicture *picture, VkImage images[4]) {
-    if (!self || !picture->handle || picture->left.id == picture->right.id)
+    if (!self || !picture->handle || picture->eyes < 1 || picture->eyes > 2 ||
+            (picture->eyes == 2 && picture->left.id == picture->right.id))
         return 0;
     if (picture->depth == 10) {
-        if (!self->gpu.q10c)
+        if (picture->eyes != 2 || !self->gpu.q10c)
             return 0;
         if (!self->unpacker) {
             const FrameVulkanHandles handles = {
@@ -316,13 +317,13 @@ int frame_importer_present(FrameImporter *self, const FramePicture *picture, VkI
         return 0;
     Import *next[2] = {
         picture_import(self, &picture->left, picture->width, picture->height),
-        picture_import(self, &picture->right, picture->width, picture->height),
+        picture->eyes == 2 ? picture_import(self, &picture->right, picture->width, picture->height) : NULL,
     };
-    if (!next[0] || !next[1] || !switch_picture(self, next, NULL, NULL))
+    if (!next[0] || (picture->eyes == 2 && !next[1]) || !switch_picture(self, next, NULL, NULL))
         return 0;
     for (unsigned eye = 0; eye < 2; ++eye)
         for (unsigned plane = 0; plane < 2; ++plane)
-            images[2 * eye + plane] = next[eye]->planes[plane].image;
+            images[2 * eye + plane] = next[eye < picture->eyes ? eye : 0]->planes[plane].image;
     self->frame = picture->handle;
     return 1;
 }
