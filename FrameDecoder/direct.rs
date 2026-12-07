@@ -3,6 +3,7 @@
 use crate::movie::Movie;
 use fp_media::frame::{Matrix, PixelLayout, SharedPicture, VideoFrame};
 use fp_media::frame_photos::StereoDecoder;
+use fp_render::frame_photos_gpu::{StereoUnpacker, VulkanHandles};
 use std::ffi::{CStr, c_char};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -49,6 +50,7 @@ pub struct Picture {
     pts: f64,
     width: u32,
     height: u32,
+    depth: u32,
     left: Surface,
     right: Surface,
 }
@@ -65,6 +67,7 @@ pub unsafe extern "C" fn frame_gpu_reader_open(
     track: i32,
     start: f64,
     end: f64,
+    hdr: i32,
 ) -> *mut Reader {
     if token.is_null() || !start.is_finite() || start < 0.0 || !end.is_finite() || start >= end {
         return std::ptr::null_mut();
@@ -104,11 +107,16 @@ pub unsafe extern "C" fn frame_gpu_reader_open(
             while requests.recv().is_ok() && !interrupted.load(Ordering::Acquire) {
                 match reader.next_frame() {
                     Ok(Some(frame)) if frame.pts < end => {
-                        if frame.shared().is_none()
+                        let compatible = match frame.layout {
+                            PixelLayout::Nv12 => hdr == 0,
+                            PixelLayout::Q10c => true,
+                            _ => false,
+                        };
+                        if !compatible
+                            || frame.shared().is_none()
                             || frame.shared_right().is_none()
-                            || frame.layout != PixelLayout::Nv12
-                            || frame.color.matrix != Matrix::Bt709
-                            || frame.color.full_range
+                            || (hdr == 0
+                                && (frame.color.matrix != Matrix::Bt709 || frame.color.full_range))
                         {
                             if diagnostics {
                                 eprintln!(
@@ -167,6 +175,11 @@ pub unsafe extern "C" fn frame_gpu_reader_next(reader: *mut Reader, out: *mut Pi
                 pts: frame.pts,
                 width: frame.width / 2,
                 height: frame.height,
+                depth: if frame.layout == PixelLayout::Q10c {
+                    10
+                } else {
+                    8
+                },
                 left,
                 right,
                 handle: Box::into_raw(Box::new(frame)),
@@ -205,5 +218,81 @@ pub unsafe extern "C" fn frame_gpu_picture_release(handle: *mut VideoFrame) {
     if !handle.is_null() {
         // SAFETY: caller transfers the owned pointer after GPU usage ends.
         drop(unsafe { Box::from_raw(handle) });
+    }
+}
+
+/// # Safety
+/// The caller supplies live handles from one Vulkan device with the required features.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn frame_gpu_q10c_new(handles: *const VulkanHandles) -> *mut StereoUnpacker {
+    let Some(handles) = (unsafe { handles.as_ref() }) else {
+        return std::ptr::null_mut();
+    };
+    match unsafe { StereoUnpacker::new(handles) } {
+        Ok(unpacker) => Box::into_raw(Box::new(unpacker)),
+        Err(error) => {
+            if std::env::var_os("FRAME_PHOTOS_GPU_DIAGNOSTICS").is_some() {
+                eprintln!("Direct 10-bit video initialisation: {error:#}");
+            }
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// # Safety
+/// `picture` owns both decoder surfaces until GPU completion. `command`
+/// is recording, and `images` holds four writable Vulkan image handles.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn frame_gpu_q10c_record(
+    unpacker: *mut StereoUnpacker,
+    command: u64,
+    picture: *const Picture,
+    images: *mut [u64; 4],
+) -> i32 {
+    let (Some(unpacker), Some(picture), Some(images)) = (
+        unsafe { unpacker.as_mut() },
+        unsafe { picture.as_ref() },
+        unsafe { images.as_mut() },
+    ) else {
+        return 0;
+    };
+    let Some(frame) = (unsafe { picture.handle.as_ref() }) else {
+        return 0;
+    };
+    let (Some(left), Some(right)) = (frame.shared(), frame.shared_right()) else {
+        return 0;
+    };
+    match unsafe { unpacker.record(command, picture.width, picture.height, [left, right]) } {
+        Ok(handles) => {
+            *images = handles;
+            1
+        }
+        Err(error) => {
+            if std::env::var_os("FRAME_PHOTOS_GPU_DIAGNOSTICS").is_some() {
+                eprintln!("Direct 10-bit video conversion: {error:#}");
+            }
+            0
+        }
+    }
+}
+
+/// # Safety
+/// The caller owns the non-null pointer and the last conversion has completed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn frame_gpu_q10c_retire_capture_buffers(unpacker: *mut StereoUnpacker) {
+    if let Some(unpacker) = unsafe { unpacker.as_mut() } {
+        unpacker.retire_capture_buffers();
+    }
+}
+
+/// # Safety
+/// A non-null pointer is owned by the caller. GPU use must have ended.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn frame_gpu_q10c_free(unpacker: *mut StereoUnpacker, device_alive: i32) {
+    if !unpacker.is_null() {
+        let mut unpacker = unsafe { Box::from_raw(unpacker) };
+        if device_alive == 0 {
+            unpacker.device_destroyed();
+        }
     }
 }

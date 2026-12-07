@@ -96,7 +96,7 @@ static int token_arg(GDExtensionConstVariantPtr arg, char token[44]) {
     return length == 43;
 }
 
-typedef enum { AVAILABLE, OPEN, PEEK, PRESENT, WIDTH, HEIGHT, IMAGE, STOP, CLOSE } Operation;
+typedef enum { AVAILABLE, OPEN, PEEK, PRESENT, WIDTH, HEIGHT, DEPTH, IMAGE, WAIT_US, STOP, CLOSE } Operation;
 
 typedef struct {
     const char *name;
@@ -106,12 +106,14 @@ typedef struct {
 
 static const Method methods[] = {
     { "available", AVAILABLE, 1 },
-    { "open_video", OPEN, 6 },
+    { "open_video", OPEN, 7 },
     { "peek_video", PEEK, 0 },
     { "present_video", PRESENT, 3 },
     { "picture_width", WIDTH, 0 },
     { "picture_height", HEIGHT, 0 },
+    { "picture_depth", DEPTH, 0 },
     { "picture_image", IMAGE, 1 },
+    { "fence_wait_us", WAIT_US, 0 },
     { "stop_video", STOP, 0 },
     { "close_video", CLOSE, 0 },
 };
@@ -131,7 +133,7 @@ static int64_t call(Video *video, Operation operation, const GDExtensionConstVar
                     track < -1 || track > INT32_MAX || !token_arg(args[2], token))
                 return 0;
             video->reader = frame_gpu_reader_open((uint16_t)port, (uint64_t)length, token, (int32_t)track,
-                float_arg(args[4]), float_arg(args[5]));
+                float_arg(args[4]), float_arg(args[5]), int_arg(args[6]) != 0);
             return video->reader != NULL;
         }
         case PEEK:
@@ -158,10 +160,12 @@ static int64_t call(Video *video, Operation operation, const GDExtensionConstVar
             return 1;
         case WIDTH: return video->pending.width;
         case HEIGHT: return video->pending.height;
+        case DEPTH: return video->pending.depth;
         case IMAGE: {
             int64_t index = int_arg(args[0]);
             return index >= 0 && index < 4 ? (int64_t)(uintptr_t)video->images[index] : 0;
         }
+        case WAIT_US: return (int64_t)frame_importer_wait_us(video->importer);
         case STOP:
             video_stop(video);
             return 1;
@@ -208,8 +212,8 @@ static void initialize(void *userdata, GDExtensionInitializationLevel level) {
     for (unsigned i = 0; i < sizeof(methods) / sizeof(methods[0]); ++i) {
         GodotString name = 0;
         make_name(&name, methods[i].name, false);
-        GDExtensionPropertyInfo args[6] = { 0 };
-        GDExtensionClassMethodArgumentMetadata metadata[6] = { 0 };
+        GDExtensionPropertyInfo args[7] = { 0 };
+        GDExtensionClassMethodArgumentMetadata metadata[7] = { 0 };
         for (unsigned j = 0; j < methods[i].argc; ++j) {
             args[j] = (GDExtensionPropertyInfo){
                 .type = GDEXTENSION_VARIANT_TYPE_NIL,

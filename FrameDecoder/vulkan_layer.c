@@ -118,6 +118,40 @@ static int extension_enabled(const VkDeviceCreateInfo *info, const char *name) {
     return 0;
 }
 
+static const void *device_feature(const VkDeviceCreateInfo *info, VkStructureType type) {
+    for (const VkBaseInStructure *feature = info->pNext; feature; feature = feature->pNext)
+        if (feature->sType == type)
+            return feature;
+    return NULL;
+}
+
+static int q10c_supported(PFN_vkGetInstanceProcAddr gipa, VkInstance instance, VkPhysicalDevice physical) {
+    PFN_vkGetPhysicalDeviceProperties2 properties =
+        (PFN_vkGetPhysicalDeviceProperties2)gipa(instance, "vkGetPhysicalDeviceProperties2");
+    PFN_vkGetPhysicalDeviceFeatures2 features =
+        (PFN_vkGetPhysicalDeviceFeatures2)gipa(instance, "vkGetPhysicalDeviceFeatures2");
+    if (!properties || !features)
+        return 0;
+    VkPhysicalDeviceDriverProperties driver = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
+    VkPhysicalDeviceProperties2 device = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &driver };
+    properties(physical, &device);
+    if (driver.driverID != VK_DRIVER_ID_MESA_TURNIP || device.properties.apiVersion < VK_API_VERSION_1_2)
+        return 0;
+    VkPhysicalDeviceBufferDeviceAddressFeatures address = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES,
+    };
+    VkPhysicalDeviceSynchronization2Features synchronization = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES, .pNext = &address,
+    };
+    VkPhysicalDeviceDescriptorBufferFeaturesEXT descriptor = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT, .pNext = &synchronization,
+    };
+    VkPhysicalDeviceFeatures2 available = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &descriptor };
+    features(physical, &available);
+    return descriptor.descriptorBuffer && synchronization.synchronization2 && address.bufferDeviceAddress &&
+        available.features.shaderStorageImageExtendedFormats;
+}
+
 static VkResult VKAPI_CALL layer_create_device(VkPhysicalDevice physical, const VkDeviceCreateInfo *info,
         const VkAllocationCallbacks *allocator, VkDevice *device) {
     VkLayerDeviceCreateInfo *chain = (void *)info->pNext;
@@ -149,6 +183,9 @@ static VkResult VKAPI_CALL layer_create_device(VkPhysicalDevice physical, const 
         VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
         VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
         VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
+        VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME,
+        VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,
+        VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME,
     };
     uint32_t count = 0;
     VkExtensionProperties *properties = NULL;
@@ -160,17 +197,62 @@ static VkResult VKAPI_CALL layer_create_device(VkPhysicalDevice physical, const 
     VkDeviceCreateInfo amended = *info;
     const char **names = NULL;
     int foreign = 0;
+    int q10c = capable;
+    for (unsigned i = 4; q10c && i < 7; ++i)
+        q10c = extension_supported(properties, count, extensions[i]);
+    if (q10c)
+        q10c = q10c_supported(gipa, instance, physical);
+    const VkPhysicalDeviceFeatures2 *features2 = device_feature(info, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
+    const VkPhysicalDeviceVulkan12Features *v12 = device_feature(info, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES);
+    const VkPhysicalDeviceVulkan13Features *v13 = device_feature(info, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
+    const VkPhysicalDeviceBufferDeviceAddressFeatures *bda = device_feature(info, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES);
+    const VkPhysicalDeviceSynchronization2Features *sync = device_feature(info, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES);
+    const VkPhysicalDeviceDescriptorBufferFeaturesEXT *db = device_feature(info, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT);
+    q10c = q10c && (!features2 || features2->features.shaderStorageImageExtendedFormats) &&
+        (!v12 || v12->bufferDeviceAddress) && (!v13 || v13->synchronization2) &&
+        (!bda || bda->bufferDeviceAddress) && (!sync || sync->synchronization2) && (!db || db->descriptorBuffer);
+    VkPhysicalDeviceFeatures core = {0};
+    VkPhysicalDeviceBufferDeviceAddressFeatures address = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES, .bufferDeviceAddress = VK_TRUE,
+    };
+    VkPhysicalDeviceSynchronization2Features synchronization = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES, .synchronization2 = VK_TRUE,
+    };
+    VkPhysicalDeviceDescriptorBufferFeaturesEXT descriptor = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT, .descriptorBuffer = VK_TRUE,
+    };
     if (capable) {
-        names = calloc((size_t)info->enabledExtensionCount + 4, sizeof(*names));
+        unsigned added = q10c ? 7 : 4;
+        names = calloc((size_t)info->enabledExtensionCount + added, sizeof(*names));
         if (names) {
             if (info->enabledExtensionCount)
                 memcpy(names, info->ppEnabledExtensionNames, (size_t)info->enabledExtensionCount * sizeof(*names));
-            for (unsigned i = 0; i < 4; ++i)
+            for (unsigned i = 0; i < added; ++i)
                 if (extension_supported(properties, count, extensions[i]) &&
                         !extension_enabled(info, extensions[i]))
                     names[amended.enabledExtensionCount++] = extensions[i];
             amended.ppEnabledExtensionNames = names;
             foreign = extension_supported(properties, count, extensions[3]);
+            if (q10c) {
+                if (!features2) {
+                    if (info->pEnabledFeatures)
+                        core = *info->pEnabledFeatures;
+                    core.shaderStorageImageExtendedFormats = VK_TRUE;
+                    amended.pEnabledFeatures = &core;
+                }
+                if (!v12 && !bda) {
+                    address.pNext = (void *)amended.pNext;
+                    amended.pNext = &address;
+                }
+                if (!v13 && !sync) {
+                    synchronization.pNext = (void *)amended.pNext;
+                    amended.pNext = &synchronization;
+                }
+                if (!db) {
+                    descriptor.pNext = (void *)amended.pNext;
+                    amended.pNext = &descriptor;
+                }
+            }
         }
     }
     free(properties);
@@ -181,6 +263,7 @@ static VkResult VKAPI_CALL layer_create_device(VkPhysicalDevice physical, const 
             .device = *device, .physical = physical, .device_proc = gdpa,
             .instance_proc = gipa, .instance = instance,
             .decoder_family = foreign ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_EXTERNAL,
+            .q10c = names && q10c,
         };
         record->dma = names != NULL;
         pthread_mutex_lock(&lock);

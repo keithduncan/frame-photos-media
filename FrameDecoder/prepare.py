@@ -29,9 +29,10 @@ render = workspace / "crates/fp-render/src"
 with (media / "lib.rs").open("a") as file:
     file.write("\npub mod frame_photos;\n")
 with (render / "lib.rs").open("a") as file:
-    file.write("\npub mod frame_photos;\n")
+    file.write("\npub mod frame_photos;\npub mod frame_photos_gpu;\n")
 (media / "frame_photos.rs").write_bytes((sources / "media.rs").read_bytes())
 (render / "frame_photos.rs").write_bytes((sources / "q10c.rs").read_bytes())
+(render / "frame_photos_gpu.rs").write_bytes((sources / "gpu_unpack.rs").read_bytes())
 update(media / "mv_hevc.rs", "let second = second.as_ref().unwrap_or(&base);",
        'let second = second.as_ref().ok_or_else(|| crate::Error::Unsupported("Missing second view".into()))?;')
 update(media / "mv_hevc.rs", """let right = if (l.width, l.height, l.format) == (r.width, r.height, r.format) {
@@ -39,7 +40,10 @@ update(media / "mv_hevc.rs", """let right = if (l.width, l.height, l.format) == 
         } else {
             left
         };""", """if (l.width, l.height, l.format) != (r.width, r.height, r.format) {
-            return Err(crate::Error::Unsupported("Mismatched stereo views".into()));
+            return Err(crate::Error::Unsupported(format!(
+                "Mismatched stereo views: {}x{} ({:#x}) and {}x{} ({:#x})",
+                l.width, l.height, l.format, r.width, r.height, r.format,
+            )));
         }""")
 update(media / "mv_hevc.rs", "        if l.format == crate::frame::PIX_FMT_Q10C {",
        """        if l.format == crate::frame::PIX_FMT_SHARED {
@@ -60,6 +64,14 @@ update(media / "decode.rs", """        if self.paired.is_some() {
         if let Some(n) = self.native.as_mut() {
             n.dec.share_frames();
         }""")
+update(media / "v4l2.rs", "            let lend = if share { MAX_LENT } else { 0 };",
+       """            // The Frame Photos shared Q10C adapter has two capture surfaces
+            // per reordered picture. Leave space for four queued eye pairs.
+            let lend = if share {
+                MAX_LENT + if matches!(layout, Layout::Q10c(_)) { 8 } else { 0 }
+            } else {
+                0
+            };""")
 update(media / "frame.rs", "    pub fn shared(&self) -> Option<&SharedPicture> {",
        """    pub fn shared_right(&self) -> Option<&SharedPicture> {
         // The shared stereo adapter stores the right Lent in AVFrame::buf[1].
@@ -73,6 +85,84 @@ update(media / "frame.rs", "    pub fn shared(&self) -> Option<&SharedPicture> {
     pub fn shared(&self) -> Option<&SharedPicture> {""")
 update(render / "video.rs", "let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE;",
        "let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC;")
+update(render / "gpu.rs", "    pub entry: ash::Entry,", """    pub entry: ash::Entry,
+    pub(crate) owns_device: bool,
+    pub(crate) device_alive: bool,""")
+update(render / "gpu.rs", "        Ok(Gpu {\n            entry,", """        Ok(Gpu {
+            entry,
+            owns_device: true,
+            device_alive: true,""")
+update(render / "gpu.rs", """        self.wait_idle();
+        // SAFETY: all resources were destroyed by their owners; the
+        // allocator must go before the device, the device before the instance.
+        unsafe {
+            ManuallyDrop::drop(&mut self.allocator);
+            self.device.destroy_device(None);
+            self.instance.destroy_instance(None);
+        }""", """        if !self.device_alive {
+            return;
+        }
+        if self.owns_device {
+            self.wait_idle();
+        }
+        // SAFETY: callers retired all resources belonging to this allocator.
+        unsafe {
+            ManuallyDrop::drop(&mut self.allocator);
+            if self.owns_device {
+                self.device.destroy_device(None);
+                self.instance.destroy_instance(None);
+            }
+        }""")
+update(render / "q10c.rs", """        let packed = dovi
+            .filter""", """        self.record_with_layout(gpu, cmd, pictures, outputs, dovi, false)
+    }
+
+    pub(crate) fn record_after_sampling(
+        &self,
+        gpu: &Gpu,
+        cmd: vk::CommandBuffer,
+        picture: &mut Picture,
+        outputs: &[Image],
+        sampled: bool,
+    ) {
+        self.record_with_layout(gpu, cmd, &mut [(picture, 0)], outputs, None, sampled);
+    }
+
+    fn record_with_layout(
+        &self,
+        gpu: &Gpu,
+        cmd: vk::CommandBuffer,
+        pictures: &mut [(&mut Picture, u32)],
+        outputs: &[Image],
+        dovi: Option<&Dovi>,
+        sampled: bool,
+    ) -> bool {
+        let packed = dovi
+            .filter""")
+update(render / "q10c.rs", """        for o in outputs {
+            mem::barrier(
+                gpu,
+                cmd,
+                o.image,
+                mem::range(0, 1),
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::GENERAL,
+                mem::TOP,
+                compute_write,""", """        let (layout, source) = if sampled {
+            (vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, mem::SHADER_READ)
+        } else {
+            (vk::ImageLayout::UNDEFINED, mem::TOP)
+        };
+        for o in outputs {
+            mem::barrier(
+                gpu,
+                cmd,
+                o.image,
+                mem::range(0, 1),
+                layout,
+                vk::ImageLayout::GENERAL,
+                source,
+                compute_write,""")
 
 with ZipFile(release) as archive:
     sections = [

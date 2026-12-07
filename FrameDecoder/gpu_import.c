@@ -1,9 +1,9 @@
-/* Treat each NV12 decoder buffer as two separately sampled Vulkan images.
- * The DMA-BUF allocation is never mapped by this bridge. */
+/* Import the decoder's NV12 or Q10C buffers without mapping their pixels. */
 #include "gpu_import.h"
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef struct {
@@ -25,6 +25,8 @@ struct FrameImporter {
     VkCommandPool pool;
     VkCommandBuffer command;
     VkFence fence;
+    StereoUnpacker *unpacker;
+    uint64_t wait_us;
     Import *imports, *current[2];
     uint32_t count;
     void *frame;
@@ -239,7 +241,15 @@ static void ownership(FrameImporter *self, Import *const pictures[2], int acquir
 
 /* Called on Godot's render thread after it has submitted the prior picture.
  * A fence protects the decoder from recycling a buffer still read by the GPU. */
-static int switch_picture(FrameImporter *self, Import *const next[2]) {
+static uint64_t monotonic_us(void) {
+    struct timespec time;
+    if (clock_gettime(CLOCK_MONOTONIC, &time))
+        return 0;
+    return (uint64_t)time.tv_sec * 1000000 + time.tv_nsec / 1000;
+}
+
+static int switch_picture(FrameImporter *self, Import *const next[2],
+        const FramePicture *unpack, VkImage images[4]) {
     VkDevice device = self->gpu.device;
     const VkCommandBufferBeginInfo begin = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -250,6 +260,13 @@ static int switch_picture(FrameImporter *self, Import *const next[2]) {
         return 0;
     ownership(self, self->current, 0);
     ownership(self, next, 1);
+    if (unpack) {
+        uint64_t handles[4];
+        if (!frame_gpu_q10c_record(self->unpacker, (uintptr_t)self->command, unpack, handles))
+            return 0;
+        for (unsigned index = 0; index < 4; ++index)
+            images[index] = (VkImage)(uintptr_t)handles[index];
+    }
     if (self->end_command(self->command) != VK_SUCCESS ||
             self->reset_fences(device, 1, &self->fence) != VK_SUCCESS)
         return 0;
@@ -258,9 +275,12 @@ static int switch_picture(FrameImporter *self, Import *const next[2]) {
         .commandBufferCount = 1,
         .pCommandBuffers = &self->command,
     };
-    if (self->submit(self->queue, 1, &submit, self->fence) != VK_SUCCESS ||
-            self->wait(device, 1, &self->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
+    if (self->submit(self->queue, 1, &submit, self->fence) != VK_SUCCESS)
         return 0;
+    uint64_t started = monotonic_us();
+    if (self->wait(device, 1, &self->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
+        return 0;
+    self->wait_us = monotonic_us() - started;
     memcpy(self->current, next, sizeof(self->current));
     for (unsigned i = 0; i < 2; ++i)
         if (self->current[i])
@@ -273,11 +293,32 @@ static int switch_picture(FrameImporter *self, Import *const next[2]) {
 int frame_importer_present(FrameImporter *self, const FramePicture *picture, VkImage images[4]) {
     if (!self || !picture->handle || picture->left.id == picture->right.id)
         return 0;
+    if (picture->depth == 10) {
+        if (!self->gpu.q10c)
+            return 0;
+        if (!self->unpacker) {
+            const FrameVulkanHandles handles = {
+                .instance = (uintptr_t)self->gpu.instance, .physical = (uintptr_t)self->gpu.physical,
+                .device = (uintptr_t)self->gpu.device, .queue = (uintptr_t)self->queue,
+                .instance_proc = (uintptr_t)self->gpu.instance_proc, .device_proc = (uintptr_t)self->gpu.device_proc,
+                .queue_family = self->family, .decoder_family = self->gpu.decoder_family,
+            };
+            self->unpacker = frame_gpu_q10c_new(&handles);
+        }
+        Import *none[2] = { NULL, NULL };
+        if (!self->unpacker || !switch_picture(self, none, picture, images))
+            return 0;
+        // The resulting images are independent of V4L2's capture surfaces.
+        frame_gpu_picture_release(picture->handle);
+        return 1;
+    }
+    if (picture->depth != 8 || self->unpacker)
+        return 0;
     Import *next[2] = {
         picture_import(self, &picture->left, picture->width, picture->height),
         picture_import(self, &picture->right, picture->width, picture->height),
     };
-    if (!next[0] || !next[1] || !switch_picture(self, next))
+    if (!next[0] || !next[1] || !switch_picture(self, next, NULL, NULL))
         return 0;
     for (unsigned eye = 0; eye < 2; ++eye)
         for (unsigned plane = 0; plane < 2; ++plane)
@@ -286,11 +327,22 @@ int frame_importer_present(FrameImporter *self, const FramePicture *picture, VkI
     return 1;
 }
 
+uint64_t frame_importer_wait_us(const FrameImporter *self) {
+    return self ? self->wait_us : 0;
+}
+
 void frame_importer_release(FrameImporter *self) {
-    if (self && self->frame) {
+    if (!self)
+        return;
+    FrameDevice registered;
+    int alive = frame_device_get(self->gpu.device, &registered);
+    // Godot still owns image views for the unpacked outputs. The separate
+    // DMA-BUF imports can be retired now, so a seek can reallocate capture.
+    if (alive && self->unpacker)
+        frame_gpu_q10c_retire_capture_buffers(self->unpacker);
+    if (self->frame) {
         Import *none[2] = { NULL, NULL };
-        FrameDevice registered;
-        if (!frame_device_get(self->gpu.device, &registered) || !switch_picture(self, none)) {
+        if (!alive || !switch_picture(self, none, NULL, NULL)) {
             frame_gpu_picture_release(self->frame);
             self->frame = NULL;
         }
@@ -303,6 +355,7 @@ void frame_importer_free(FrameImporter *self) {
     FrameDevice registered;
     if (!frame_device_get(self->gpu.device, &registered)) {
         // At application exit Vulkan has already released the device's objects.
+        frame_gpu_q10c_free(self->unpacker, 0);
         frame_gpu_picture_release(self->frame);
         while (self->imports) {
             Import *import = self->imports;
@@ -313,6 +366,7 @@ void frame_importer_free(FrameImporter *self) {
         return;
     }
     frame_importer_release(self);
+    frame_gpu_q10c_free(self->unpacker, 1);
     while (self->imports) {
         Import *import = self->imports;
         self->imports = import->next;
