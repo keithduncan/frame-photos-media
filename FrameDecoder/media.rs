@@ -6,6 +6,7 @@ use crate::input::Input;
 use crate::{Error, Result};
 use fp_core::ByteSource;
 use std::sync::{Arc, atomic::AtomicBool};
+use std::time::{Duration, Instant};
 
 pub struct MovieDecoder {
     input: Input,
@@ -123,9 +124,27 @@ impl MovieDecoder {
     }
 
     pub fn next_frame(&mut self) -> Result<Option<VideoFrame>> {
+        self.decode_next(None)
+    }
+
+    pub fn next_frame_with_demux_time(&mut self) -> Result<(Option<VideoFrame>, u64)> {
+        let mut elapsed = Duration::ZERO;
+        let frame = self.decode_next(Some(&mut elapsed))?;
+        Ok((frame, elapsed.as_micros() as u64))
+    }
+
+    fn decode_next(&mut self, mut demux: Option<&mut Duration>) -> Result<Option<VideoFrame>> {
         loop {
             if !self.pending && !self.draining {
-                while self.input.read(self.packet.as_ptr())? {
+                loop {
+                    let started = demux.is_some().then(Instant::now);
+                    let available = self.input.read(self.packet.as_ptr())?;
+                    if let (Some(started), Some(elapsed)) = (started, demux.as_deref_mut()) {
+                        *elapsed += started.elapsed();
+                    }
+                    if !available {
+                        break;
+                    }
                     if self.packet.stream_index() == self.index {
                         self.pending = true;
                         break;

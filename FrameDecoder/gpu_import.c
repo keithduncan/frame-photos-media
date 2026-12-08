@@ -26,7 +26,11 @@ struct FrameImporter {
     VkCommandBuffer command;
     VkFence fence;
     StereoUnpacker *unpacker;
-    uint64_t wait_us;
+    uint64_t wait_us, record_us, submit_us;
+    int64_t unpack_us;
+    VkQueryPool timestamps;
+    uint64_t timestamp_mask;
+    double timestamp_ns_per_tick;
     Import *imports, *current[2];
     uint32_t count;
     void *frame;
@@ -49,6 +53,10 @@ struct FrameImporter {
     PFN_vkResetFences reset_fences;
     PFN_vkQueueSubmit submit;
     PFN_vkWaitForFences wait;
+    PFN_vkDestroyQueryPool destroy_queries;
+    PFN_vkCmdResetQueryPool reset_queries;
+    PFN_vkCmdWriteTimestamp write_timestamp;
+    PFN_vkGetQueryPoolResults query_results;
 };
 
 FrameImporter *frame_importer_new(VkDevice device, VkQueue queue, uint32_t family) {
@@ -248,9 +256,57 @@ static uint64_t monotonic_us(void) {
     return (uint64_t)time.tv_sec * 1000000 + time.tv_nsec / 1000;
 }
 
-static int switch_picture(FrameImporter *self, Import *const next[2],
-        const FramePicture *unpack, VkImage images[4]) {
+static void prepare_timestamps(FrameImporter *self) {
+    if (self->timestamp_mask || self->timestamps)
+        return;
+    // A nonzero mask also records that we already tested an unsupported queue.
+    self->timestamp_mask = UINT64_MAX;
+    VkInstance instance = self->gpu.instance;
     VkDevice device = self->gpu.device;
+    PFN_vkGetPhysicalDeviceQueueFamilyProperties get_families =
+        (PFN_vkGetPhysicalDeviceQueueFamilyProperties)self->gpu.instance_proc(instance, "vkGetPhysicalDeviceQueueFamilyProperties");
+    PFN_vkGetPhysicalDeviceProperties get_properties =
+        (PFN_vkGetPhysicalDeviceProperties)self->gpu.instance_proc(instance, "vkGetPhysicalDeviceProperties");
+    PFN_vkCreateQueryPool create_queries = (PFN_vkCreateQueryPool)self->gpu.device_proc(device, "vkCreateQueryPool");
+    self->destroy_queries = (PFN_vkDestroyQueryPool)self->gpu.device_proc(device, "vkDestroyQueryPool");
+    self->reset_queries = (PFN_vkCmdResetQueryPool)self->gpu.device_proc(device, "vkCmdResetQueryPool");
+    self->write_timestamp = (PFN_vkCmdWriteTimestamp)self->gpu.device_proc(device, "vkCmdWriteTimestamp");
+    self->query_results = (PFN_vkGetQueryPoolResults)self->gpu.device_proc(device, "vkGetQueryPoolResults");
+    if (!get_families || !get_properties || !create_queries || !self->destroy_queries ||
+            !self->reset_queries || !self->write_timestamp || !self->query_results)
+        return;
+    uint32_t count = 0;
+    get_families(self->gpu.physical, &count, NULL);
+    VkQueueFamilyProperties *families = calloc(count, sizeof(*families));
+    if (!families)
+        return;
+    get_families(self->gpu.physical, &count, families);
+    uint32_t bits = self->family < count ? families[self->family].timestampValidBits : 0;
+    free(families);
+    if (!bits)
+        return;
+    VkPhysicalDeviceProperties properties;
+    get_properties(self->gpu.physical, &properties);
+    self->timestamp_ns_per_tick = properties.limits.timestampPeriod;
+    if (bits < 64)
+        self->timestamp_mask = (UINT64_C(1) << bits) - 1;
+    const VkQueryPoolCreateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        .queryType = VK_QUERY_TYPE_TIMESTAMP,
+        .queryCount = 2,
+    };
+    if (create_queries(device, &info, NULL, &self->timestamps) != VK_SUCCESS)
+        self->timestamps = VK_NULL_HANDLE;
+}
+
+static int switch_picture(FrameImporter *self, Import *const next[2],
+        const FramePicture *unpack, VkImage images[4], int profile) {
+    VkDevice device = self->gpu.device;
+    if (unpack && profile)
+        prepare_timestamps(self);
+    VkQueryPool timestamps = unpack && profile ? self->timestamps : VK_NULL_HANDLE;
+    uint64_t recorded = profile ? monotonic_us() : 0;
+    self->unpack_us = -1;
     const VkCommandBufferBeginInfo begin = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
@@ -262,8 +318,14 @@ static int switch_picture(FrameImporter *self, Import *const next[2],
     ownership(self, next, 1);
     if (unpack) {
         uint64_t handles[4];
+        if (timestamps) {
+            self->reset_queries(self->command, timestamps, 0, 2);
+            self->write_timestamp(self->command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, timestamps, 0);
+        }
         if (!frame_gpu_q10c_record(self->unpacker, (uintptr_t)self->command, unpack, handles))
             return 0;
+        if (timestamps)
+            self->write_timestamp(self->command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps, 1);
         for (unsigned index = 0; index < 4; ++index)
             images[index] = (VkImage)(uintptr_t)handles[index];
     }
@@ -275,12 +337,23 @@ static int switch_picture(FrameImporter *self, Import *const next[2],
         .commandBufferCount = 1,
         .pCommandBuffers = &self->command,
     };
+    uint64_t submitted = profile ? monotonic_us() : 0;
     if (self->submit(self->queue, 1, &submit, self->fence) != VK_SUCCESS)
         return 0;
     uint64_t started = monotonic_us();
     if (self->wait(device, 1, &self->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
         return 0;
     self->wait_us = monotonic_us() - started;
+    if (profile) {
+        self->record_us = submitted - recorded;
+        self->submit_us = started - submitted;
+    }
+    if (timestamps) {
+        uint64_t ticks[2];
+        if (self->query_results(device, timestamps, 0, 2, sizeof(ticks), ticks, sizeof(ticks[0]),
+                VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+            self->unpack_us = (int64_t)(((ticks[1] - ticks[0]) & self->timestamp_mask) * self->timestamp_ns_per_tick / 1000.0);
+    }
     memcpy(self->current, next, sizeof(self->current));
     for (unsigned i = 0; i < 2; ++i)
         if (self->current[i])
@@ -290,7 +363,7 @@ static int switch_picture(FrameImporter *self, Import *const next[2],
     return 1;
 }
 
-int frame_importer_present(FrameImporter *self, const FramePicture *picture, VkImage images[4]) {
+int frame_importer_present(FrameImporter *self, const FramePicture *picture, VkImage images[4], int profile) {
     if (!self || !picture->handle || picture->eyes < 1 || picture->eyes > 2 ||
             (picture->eyes == 2 && picture->left.id == picture->right.id))
         return 0;
@@ -307,7 +380,7 @@ int frame_importer_present(FrameImporter *self, const FramePicture *picture, VkI
             self->unpacker = frame_gpu_q10c_new(&handles);
         }
         Import *none[2] = { NULL, NULL };
-        if (!self->unpacker || !switch_picture(self, none, picture, images))
+        if (!self->unpacker || !switch_picture(self, none, picture, images, profile))
             return 0;
         // The resulting images are independent of V4L2's capture surfaces.
         frame_gpu_picture_release(picture->handle);
@@ -319,7 +392,7 @@ int frame_importer_present(FrameImporter *self, const FramePicture *picture, VkI
         picture_import(self, &picture->left, picture->width, picture->height),
         picture->eyes == 2 ? picture_import(self, &picture->right, picture->width, picture->height) : NULL,
     };
-    if (!next[0] || (picture->eyes == 2 && !next[1]) || !switch_picture(self, next, NULL, NULL))
+    if (!next[0] || (picture->eyes == 2 && !next[1]) || !switch_picture(self, next, NULL, NULL, profile))
         return 0;
     for (unsigned eye = 0; eye < 2; ++eye)
         for (unsigned plane = 0; plane < 2; ++plane)
@@ -330,6 +403,18 @@ int frame_importer_present(FrameImporter *self, const FramePicture *picture, VkI
 
 uint64_t frame_importer_wait_us(const FrameImporter *self) {
     return self ? self->wait_us : 0;
+}
+
+uint64_t frame_importer_record_us(const FrameImporter *self) {
+    return self ? self->record_us : 0;
+}
+
+uint64_t frame_importer_submit_us(const FrameImporter *self) {
+    return self ? self->submit_us : 0;
+}
+
+int64_t frame_importer_unpack_us(const FrameImporter *self) {
+    return self ? self->unpack_us : -1;
 }
 
 void frame_importer_release(FrameImporter *self) {
@@ -343,7 +428,7 @@ void frame_importer_release(FrameImporter *self) {
         frame_gpu_q10c_retire_capture_buffers(self->unpacker);
     if (self->frame) {
         Import *none[2] = { NULL, NULL };
-        if (!alive || !switch_picture(self, none, NULL, NULL)) {
+        if (!alive || !switch_picture(self, none, NULL, NULL, 0)) {
             frame_gpu_picture_release(self->frame);
             self->frame = NULL;
         }
@@ -375,6 +460,8 @@ void frame_importer_free(FrameImporter *self) {
     }
     if (self->fence)
         self->destroy_fence(self->gpu.device, self->fence, NULL);
+    if (self->timestamps)
+        self->destroy_queries(self->gpu.device, self->timestamps, NULL);
     if (self->pool)
         self->destroy_command_pool(self->gpu.device, self->pool, NULL);
     free(self);

@@ -8,13 +8,21 @@ use fp_render::frame_photos_gpu::{StereoUnpacker, VulkanHandles};
 use std::ffi::{CStr, c_char};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
+use std::time::Instant;
+
+struct Decoded {
+    frame: VideoFrame,
+    decode_us: u64,
+    demux_us: u64,
+}
 
 pub struct Reader {
     stop: Arc<AtomicBool>,
     demand: mpsc::SyncSender<()>,
-    frames: mpsc::Receiver<Option<VideoFrame>>,
+    frames: mpsc::Receiver<Option<Decoded>>,
     requested: bool,
     stereo: bool,
+    prefetch: bool,
 }
 
 impl Drop for Reader {
@@ -54,6 +62,8 @@ pub struct Picture {
     height: u32,
     depth: u32,
     eyes: u32,
+    decode_us: u64,
+    demux_us: u64,
     left: Surface,
     right: Surface,
 }
@@ -124,8 +134,10 @@ pub unsafe extern "C" fn frame_gpu_reader_open(
             // Decode on demand so displayed frames leave V4L2 room for its
             // reference and reorder buffers.
             while requests.recv().is_ok() && !interrupted.load(Ordering::Acquire) {
-                match reader.next_frame() {
-                    Ok(Some(frame)) if frame.pts < end => {
+                let started = Instant::now();
+                match reader.next_frame_with_demux_time() {
+                    Ok((Some(frame), demux_us)) if frame.pts < end => {
+                        let decode_us = started.elapsed().as_micros() as u64;
                         let compatible = match frame.layout {
                             PixelLayout::Nv12 => !hdr,
                             PixelLayout::Q10c => !camera,
@@ -145,7 +157,14 @@ pub unsafe extern "C" fn frame_gpu_reader_open(
                             }
                             return;
                         }
-                        if decoded.send(Some(frame)).is_err() {
+                        if decoded
+                            .send(Some(Decoded {
+                                frame,
+                                decode_us,
+                                demux_us,
+                            }))
+                            .is_err()
+                        {
                             return;
                         }
                     }
@@ -171,6 +190,10 @@ pub unsafe extern "C" fn frame_gpu_reader_open(
         frames,
         requested: false,
         stereo,
+        // Offline mono HDR releases capture surfaces after unpacking. Keep one
+        // decoded frame ahead of the render thread without adding a live queue
+        // or holding extra NV12 display or stereo reference surfaces.
+        prefetch: length != 0 && hdr && !stereo,
     }))
 }
 
@@ -187,8 +210,12 @@ pub unsafe extern "C" fn frame_gpu_reader_next(reader: *mut Reader, out: *mut Pi
         return -1;
     }
     match reader.frames.try_recv() {
-        Ok(Some(frame)) => {
-            reader.requested = false;
+        Ok(Some(Decoded {
+            frame,
+            decode_us,
+            demux_us,
+        })) => {
+            reader.requested = reader.prefetch && reader.demand.try_send(()).is_ok();
             let left = Surface::from(frame.shared().unwrap());
             let right = if reader.stereo {
                 Surface::from(frame.shared_right().unwrap())
@@ -206,6 +233,8 @@ pub unsafe extern "C" fn frame_gpu_reader_next(reader: *mut Reader, out: *mut Pi
                     8
                 },
                 eyes,
+                decode_us,
+                demux_us,
                 left,
                 right,
                 handle: Box::into_raw(Box::new(frame)),

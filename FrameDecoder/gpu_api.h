@@ -16,6 +16,7 @@ typedef struct {
     void *handle;
     double pts;
     uint32_t width, height, depth, eyes;
+    uint64_t decode_us, demux_us;
     FrameSurface left, right;
 } FramePicture;
 

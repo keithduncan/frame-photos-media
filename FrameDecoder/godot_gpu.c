@@ -96,7 +96,8 @@ static int token_arg(GDExtensionConstVariantPtr arg, char token[44]) {
     return length == 43;
 }
 
-typedef enum { AVAILABLE, OPEN, PEEK, PRESENT, WIDTH, HEIGHT, DEPTH, IMAGE, WAIT_US, STOP, CLOSE } Operation;
+typedef enum { AVAILABLE, OPEN, PEEK, PRESENT, WIDTH, HEIGHT, DEPTH, IMAGE, WAIT_US,
+    DECODE_US, DEMUX_US, RECORD_US, SUBMIT_US, UNPACK_US, STOP, CLOSE } Operation;
 
 typedef struct {
     const char *name;
@@ -108,12 +109,17 @@ static const Method methods[] = {
     { "available", AVAILABLE, 1 },
     { "open_video", OPEN, 7 },
     { "peek_video", PEEK, 0 },
-    { "present_video", PRESENT, 3 },
+    { "present_video", PRESENT, 4 },
     { "picture_width", WIDTH, 0 },
     { "picture_height", HEIGHT, 0 },
     { "picture_depth", DEPTH, 0 },
     { "picture_image", IMAGE, 1 },
     { "fence_wait_us", WAIT_US, 0 },
+    { "decode_us", DECODE_US, 0 },
+    { "demux_us", DEMUX_US, 0 },
+    { "record_us", RECORD_US, 0 },
+    { "queue_submit_us", SUBMIT_US, 0 },
+    { "unpack_us", UNPACK_US, 0 },
     { "stop_video", STOP, 0 },
     { "close_video", CLOSE, 0 },
 };
@@ -155,7 +161,7 @@ static int64_t call(Video *video, Operation operation, const GDExtensionConstVar
             if (!video->importer)
                 video->importer = frame_importer_new((VkDevice)(intptr_t)int_arg(args[0]),
                     (VkQueue)(intptr_t)int_arg(args[1]), (uint32_t)int_arg(args[2]));
-            if (!frame_importer_present(video->importer, &video->pending, video->images))
+            if (!frame_importer_present(video->importer, &video->pending, video->images, int_arg(args[3]) != 0))
                 return 0;
             video->pending.handle = NULL;
             return 1;
@@ -167,6 +173,11 @@ static int64_t call(Video *video, Operation operation, const GDExtensionConstVar
             return index >= 0 && index < 4 ? (int64_t)(uintptr_t)video->images[index] : 0;
         }
         case WAIT_US: return (int64_t)frame_importer_wait_us(video->importer);
+        case DECODE_US: return (int64_t)video->pending.decode_us;
+        case DEMUX_US: return (int64_t)video->pending.demux_us;
+        case RECORD_US: return (int64_t)frame_importer_record_us(video->importer);
+        case SUBMIT_US: return (int64_t)frame_importer_submit_us(video->importer);
+        case UNPACK_US: return frame_importer_unpack_us(video->importer);
         case STOP:
             video_stop(video);
             return 1;
