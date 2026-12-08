@@ -4,6 +4,8 @@ This source builds the Linux ARM64 media helper and Vulkan bridge used by the St
 
 `frame-photos-media` has three commands. `probe` reads metadata, `transcode` processes video and audio, and `hardware` streams timestamped images from V4L2. The first two use the FFmpeg frontends and accept their corresponding arguments. For `hardware`, pass the loopback port, original byte length, track index (or `-`), seek time in seconds, packed width and height, and an optional `mono` or `stereo` layout. The default layout is `stereo`. Send the loopback bearer token on standard input. Output consists of a little-endian `f64` presentation timestamp followed by one packed NV12 frame per packet.
 
+For live conversions, call `hardware 0 0 - POSITION WIDTH HEIGHT stereo-live` and stream the host’s fragmented MV-HEVC MP4 on standard input. The transport authenticates the host and requests a new stream starting at the requested source position for each seek. The hardware helper reads the stream sequentially and returns timestamps on the original video timeline.
+
 ## Build on ARM64 Linux
 
 Use Rust 1.99.1, a Linux ARM64 C toolchain with `objcopy` or `llvm-objcopy`, Bash, Make, Git, Python 3, `curl`, `patch`, `shasum`, and Godot 4.6.3. From the repository root, run the following command with the path to your Godot editor executable.

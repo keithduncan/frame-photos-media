@@ -33,6 +33,12 @@ with (render / "lib.rs").open("a") as file:
 (media / "frame_photos.rs").write_bytes((sources / "media.rs").read_bytes())
 (render / "frame_photos.rs").write_bytes((sources / "q10c.rs").read_bytes())
 (render / "frame_photos_gpu.rs").write_bytes((sources / "gpu_unpack.rs").read_bytes())
+update(media / "input.rs", "            (*fmt).pb = io.as_ptr();", """            if src.streamed() && name == "movie.mov" {
+                // The live conversion includes the stream configuration in its CMAF init segment.
+                (*fmt).probesize = 2_048;
+                (*fmt).max_analyze_duration = 1;
+            }
+            (*fmt).pb = io.as_ptr();""")
 update(media / "mv_hevc.rs", "let second = second.as_ref().unwrap_or(&base);",
        'let second = second.as_ref().ok_or_else(|| crate::Error::Unsupported("Missing second view".into()))?;')
 update(media / "mv_hevc.rs", """let right = if (l.width, l.height, l.format) == (r.width, r.height, r.format) {

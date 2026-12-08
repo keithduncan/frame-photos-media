@@ -45,6 +45,7 @@ impl MovieDecoder {
         shared: bool,
         stereo: bool,
     ) -> Result<Self> {
+        let growing = source.streamed();
         let mut input = Input::open(source, "movie.mov", Arc::clone(&interrupted))?;
         let index = index
             .or_else(|| input.best_stream(fp_ffmpeg_sys::AVMEDIA_TYPE_VIDEO))
@@ -72,7 +73,9 @@ impl MovieDecoder {
                 ));
             }
         }
-        if position > 0.0 {
+        if growing {
+            input.start_at(position);
+        } else if position > 0.0 {
             input.seek(position)?;
         }
         // The renderer can unpack the Frame's 10-bit Q10C capture buffers.

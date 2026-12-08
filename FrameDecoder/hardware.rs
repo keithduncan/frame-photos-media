@@ -1,11 +1,12 @@
 use crate::movie::Movie;
+use fp_core::ByteSource;
 use fp_ffmpeg_sys as ff;
 use fp_media::frame::{ColorInfo, Matrix, PixelLayout, VideoFrame};
 use fp_media::frame_photos::MovieDecoder;
 use fp_render::frame_photos::LinearStereo;
 use std::error::Error;
 use std::io::{self, BufRead, BufWriter, Read, Write};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -178,25 +179,64 @@ impl Drop for Scale {
     }
 }
 
+#[derive(Default)]
+struct GrowingMovie {
+    offset: Mutex<u64>,
+}
+
+impl ByteSource for GrowingMovie {
+    fn size(&self) -> Option<u64> {
+        None
+    }
+
+    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
+        let mut position = self.offset.lock().unwrap();
+        if offset != *position {
+            return Err(io::Error::other(
+                "A live conversion can only be read in order",
+            ));
+        }
+        let count = io::stdin().lock().read(buffer)?;
+        *position += count as u64;
+        Ok(count)
+    }
+
+    fn describe(&self) -> String {
+        "Frame Photos live conversion".into()
+    }
+
+    fn streamed(&self) -> bool {
+        true
+    }
+}
+
 pub fn run(arguments: &[&str]) -> Result<()> {
     let [port, length, track, position, width, height, mode @ ..] = arguments else {
         return Err("Expected movie port, length, track, time and output dimensions".into());
     };
     let stereo = match mode {
-        [] | ["stereo"] => true,
+        [] | ["stereo" | "stereo-live"] => true,
         ["mono"] => false,
         _ => return Err("Expected mono or stereo video layout".into()),
     };
-    let mut bearer = String::new();
-    io::stdin().lock().take(128).read_line(&mut bearer)?;
-    let movie = Movie::new(port.parse()?, length.parse()?, bearer.trim_end())?;
+    let movie: Arc<dyn ByteSource> = if mode == ["stereo-live"] {
+        Arc::new(GrowingMovie::default())
+    } else {
+        let mut bearer = String::new();
+        io::stdin().lock().take(128).read_line(&mut bearer)?;
+        Arc::new(Movie::new(
+            port.parse()?,
+            length.parse()?,
+            bearer.trim_end(),
+        )?)
+    };
     let mut scale = Scale::new(width.parse()?, height.parse()?, stereo)?;
     let track = if *track == "-" {
         None
     } else {
         Some(track.parse()?)
     };
-    let mut decoder = MovieDecoder::open(Arc::new(movie), track, position.parse()?, stereo)?;
+    let mut decoder = MovieDecoder::open(movie, track, position.parse()?, stereo)?;
     let mut linear = None;
     let mut output = BufWriter::with_capacity(64 * 1024, io::stdout().lock());
     while let Some(frame) = decoder.next_frame()? {
