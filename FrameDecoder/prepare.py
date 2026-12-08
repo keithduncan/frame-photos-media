@@ -38,7 +38,20 @@ update(media / "input.rs", "            (*fmt).pb = io.as_ptr();", """          
                 (*fmt).probesize = 2_048;
                 (*fmt).max_analyze_duration = 1;
             }
+            let format = if src.streamed() && name == "camera.h264" {
+                // The camera sends Annex B with SPS/PPS at every restart.
+                (*fmt).probesize = 65_536;
+                (*fmt).max_analyze_duration = 1;
+                ff::av_find_input_format(c"h264".as_ptr())
+            } else {
+                std::ptr::null()
+            };
             (*fmt).pb = io.as_ptr();""")
+update(media / "input.rs", """                    cname.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),""", """                    cname.as_ptr(),
+                    format,
+                    std::ptr::null_mut(),""")
 update(media / "mv_hevc.rs", "let second = second.as_ref().unwrap_or(&base);",
        'let second = second.as_ref().ok_or_else(|| crate::Error::Unsupported("Missing second view".into()))?;')
 update(media / "mv_hevc.rs", """let right = if (l.width, l.height, l.format) == (r.width, r.height, r.format) {

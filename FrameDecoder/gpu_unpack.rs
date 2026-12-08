@@ -25,7 +25,7 @@ pub struct VulkanHandles {
 pub struct StereoUnpacker {
     gpu: Gpu,
     converter: Converter,
-    extent: Option<(u32, u32)>,
+    extent: Option<(u32, u32, usize)>,
     planes: [Vec<Image>; 2],
     imports: HashMap<(u64, usize), Picture>,
     sampled: bool,
@@ -139,16 +139,18 @@ impl StereoUnpacker {
     }
 
     /// # Safety
-    /// `command` is recording on this device. Both pictures are lent by
+    /// `command` is recording on this device. The pictures are lent by
     /// V4L2 until the caller observes completion of the command buffer.
     pub unsafe fn record(
         &mut self,
         command: u64,
         width: u32,
         height: u32,
-        pictures: [&SharedPicture; 2],
+        pictures: &[&SharedPicture],
     ) -> Result<[u64; 4]> {
-        if self.extent.is_some_and(|size| size != (width, height))
+        let extent = (width, height, pictures.len());
+        if self.extent.is_some_and(|old| old != extent)
+            || !(1..=2).contains(&pictures.len())
             || width == 0
             || height == 0
             || width % 2 != 0
@@ -160,7 +162,7 @@ impl StereoUnpacker {
         }
         if self.extent.is_none() {
             let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE;
-            for eye in &mut self.planes {
+            for eye in &mut self.planes[..pictures.len()] {
                 eye.push(Image::new(
                     &self.gpu,
                     width,
@@ -180,9 +182,9 @@ impl StereoUnpacker {
                     "P010 chroma",
                 )?);
             }
-            self.extent = Some((width, height));
+            self.extent = Some(extent);
         }
-        for (eye, surface) in pictures.into_iter().enumerate() {
+        for (eye, surface) in pictures.iter().enumerate() {
             let key = (surface.buffer, eye);
             if let std::collections::hash_map::Entry::Vacant(slot) = self.imports.entry(key) {
                 let geometry = Geometry {
@@ -203,7 +205,7 @@ impl StereoUnpacker {
         }
         let command = vk::CommandBuffer::from_raw(command);
         let mut handles = [0; 4];
-        for (eye, surface) in pictures.into_iter().enumerate() {
+        for (eye, surface) in pictures.iter().enumerate() {
             let picture = self.imports.get_mut(&(surface.buffer, eye)).unwrap();
             let planes = &self.planes[eye];
             self.converter
@@ -211,6 +213,10 @@ impl StereoUnpacker {
             for (index, plane) in planes.iter().enumerate() {
                 handles[2 * eye + index] = plane.image.as_raw();
             }
+        }
+        if pictures.len() == 1 {
+            handles[2] = handles[0];
+            handles[3] = handles[1];
         }
         self.sampled = true;
         Ok(handles)

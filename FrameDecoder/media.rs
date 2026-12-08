@@ -18,6 +18,7 @@ pub struct MovieDecoder {
     draining: bool,
     drained: bool,
     position: f64,
+    camera_frames: Option<u64>,
 }
 
 impl MovieDecoder {
@@ -34,6 +35,7 @@ impl MovieDecoder {
             Arc::new(AtomicBool::new(false)),
             false,
             stereo,
+            false,
         )
     }
 
@@ -44,9 +46,11 @@ impl MovieDecoder {
         interrupted: Arc<AtomicBool>,
         shared: bool,
         stereo: bool,
+        camera: bool,
     ) -> Result<Self> {
         let growing = source.streamed();
-        let mut input = Input::open(source, "movie.mov", Arc::clone(&interrupted))?;
+        let format = if camera { "camera.h264" } else { "movie.mov" };
+        let mut input = Input::open(source, format, Arc::clone(&interrupted))?;
         let index = index
             .or_else(|| input.best_stream(fp_ffmpeg_sys::AVMEDIA_TYPE_VIDEO))
             .ok_or(Error::NoStream("video"))?;
@@ -60,6 +64,9 @@ impl MovieDecoder {
         if !stereo {
             // SAFETY: the selected stream belongs to the open input.
             let codec = unsafe { (*(*stream).codecpar).codec_id };
+            if camera && codec != fp_ffmpeg_sys::AV_CODEC_ID_H264 {
+                return Err(Error::Unsupported("Expected an AVC camera stream".into()));
+            }
             if multiview
                 || !matches!(
                     codec,
@@ -97,6 +104,7 @@ impl MovieDecoder {
             draining: false,
             drained: false,
             position,
+            camera_frames: camera.then_some(0),
         };
         result.require_hardware()?;
         Ok(result)
@@ -139,13 +147,18 @@ impl MovieDecoder {
             self.require_hardware()?;
             match received {
                 Some(true) => {
-                    let pts = self
-                        .decoder
-                        .frame_time(&self.frame)
-                        .filter(|time| time.is_finite())
-                        .ok_or_else(|| {
-                            Error::Unsupported("Missing presentation timestamp".into())
-                        })?;
+                    let pts = if let Some(count) = &mut self.camera_frames {
+                        let next = *count as f64 / 30.0;
+                        *count += 1;
+                        next
+                    } else {
+                        self.decoder
+                            .frame_time(&self.frame)
+                            .filter(|time| time.is_finite())
+                            .ok_or_else(|| {
+                                Error::Unsupported("Missing presentation timestamp".into())
+                            })?
+                    };
                     if pts + 0.000_001 >= self.position {
                         let frame = self.converter.convert(self.frame.take_raw(), pts, 0.0, 0)?;
                         return Ok(Some(frame));

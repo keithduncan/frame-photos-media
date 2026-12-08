@@ -1,6 +1,7 @@
 //! In-process V4L2 reader used by the optional Vulkan texture bridge.
 
-use crate::movie::Movie;
+use crate::movie::{LiveMovie, Movie};
+use fp_core::ByteSource;
 use fp_media::frame::{Matrix, PixelLayout, SharedPicture, VideoFrame};
 use fp_media::frame_photos::MovieDecoder;
 use fp_render::frame_photos_gpu::{StereoUnpacker, VulkanHandles};
@@ -71,36 +72,46 @@ pub unsafe extern "C" fn frame_gpu_reader_open(
     end: f64,
     mode: i32,
 ) -> *mut Reader {
-    let (hdr, stereo) = match mode {
-        0 => (false, true),
-        1 => (true, true),
-        2 => (false, false),
+    let (hdr, stereo, camera) = match mode {
+        0 => (false, true, false),
+        1 => (true, true, false),
+        2 => (false, false, false),
+        3 => (true, false, false),
+        4 if length == 0 => (false, false, true),
         _ => return std::ptr::null_mut(),
     };
+    let end = if camera { f64::MAX } else { end };
     if token.is_null() || !start.is_finite() || start < 0.0 || !end.is_finite() || start >= end {
         return std::ptr::null_mut();
     }
     let Ok(token) = (unsafe { CStr::from_ptr(token) }).to_str() else {
         return std::ptr::null_mut();
     };
-    let Ok(movie) = Movie::new(port, length, token) else {
-        return std::ptr::null_mut();
-    };
     let (demand, requests) = mpsc::sync_channel(1);
     let (decoded, frames) = mpsc::sync_channel(1);
     let stop = Arc::new(AtomicBool::new(false));
+    let source: std::io::Result<Arc<dyn ByteSource>> = if length == 0 {
+        LiveMovie::new(port, token, Arc::clone(&stop))
+            .map(|movie| Arc::new(movie) as Arc<dyn ByteSource>)
+    } else {
+        Movie::new(port, length, token).map(|movie| Arc::new(movie) as Arc<dyn ByteSource>)
+    };
+    let Ok(source) = source else {
+        return std::ptr::null_mut();
+    };
     let interrupted = Arc::clone(&stop);
     let diagnostics = std::env::var_os("FRAME_PHOTOS_GPU_DIAGNOSTICS").is_some();
     let worker = std::thread::Builder::new()
         .name("video hardware decoder".into())
         .spawn(move || {
             let mut reader = match MovieDecoder::with_buffers(
-                Arc::new(movie),
+                source,
                 usize::try_from(track).ok(),
                 start,
                 Arc::clone(&interrupted),
                 true,
                 stereo,
+                camera,
             ) {
                 Ok(reader) => reader,
                 Err(error) => {
@@ -117,7 +128,7 @@ pub unsafe extern "C" fn frame_gpu_reader_open(
                     Ok(Some(frame)) if frame.pts < end => {
                         let compatible = match frame.layout {
                             PixelLayout::Nv12 => !hdr,
-                            PixelLayout::Q10c => stereo,
+                            PixelLayout::Q10c => !camera,
                             _ => false,
                         };
                         if !compatible
@@ -255,7 +266,7 @@ pub unsafe extern "C" fn frame_gpu_q10c_new(handles: *const VulkanHandles) -> *m
 }
 
 /// # Safety
-/// `picture` owns both decoder surfaces until GPU completion. `command`
+/// `picture` owns the decoder surfaces until GPU completion. `command`
 /// is recording, and `images` holds four writable Vulkan image handles.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn frame_gpu_q10c_record(
@@ -271,13 +282,30 @@ pub unsafe extern "C" fn frame_gpu_q10c_record(
     ) else {
         return 0;
     };
+    if !(1..=2).contains(&picture.eyes) {
+        return 0;
+    }
     let Some(frame) = (unsafe { picture.handle.as_ref() }) else {
         return 0;
     };
-    let (Some(left), Some(right)) = (frame.shared(), frame.shared_right()) else {
+    let Some(left) = frame.shared() else {
         return 0;
     };
-    match unsafe { unpacker.record(command, picture.width, picture.height, [left, right]) } {
+    let surfaces = if picture.eyes == 1 {
+        [left, left]
+    } else if let Some(right) = frame.shared_right() {
+        [left, right]
+    } else {
+        return 0;
+    };
+    match unsafe {
+        unpacker.record(
+            command,
+            picture.width,
+            picture.height,
+            &surfaces[..picture.eyes as usize],
+        )
+    } {
         Ok(handles) => {
             *images = handles;
             1

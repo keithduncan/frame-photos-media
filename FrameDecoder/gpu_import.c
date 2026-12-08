@@ -295,7 +295,7 @@ int frame_importer_present(FrameImporter *self, const FramePicture *picture, VkI
             (picture->eyes == 2 && picture->left.id == picture->right.id))
         return 0;
     if (picture->depth == 10) {
-        if (picture->eyes != 2 || !self->gpu.q10c)
+        if (!self->gpu.q10c)
             return 0;
         if (!self->unpacker) {
             const FrameVulkanHandles handles = {

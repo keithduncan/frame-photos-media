@@ -6,6 +6,8 @@ This source builds the Linux ARM64 media helper and Vulkan bridge used by the St
 
 For live conversions, call `hardware 0 0 - POSITION WIDTH HEIGHT stereo-live` and stream the host’s fragmented MV-HEVC MP4 on standard input. The transport authenticates the host and requests a new stream starting at the requested source position for each seek. The hardware helper reads the stream sequentially and returns timestamps on the original video timeline.
 
+The Vulkan bridge also reads sequential media from the authenticated loopback endpoint. Pass an original byte length of zero for a chunked stream. For Live Camera, the stream is packed Annex B H.264 with two views in one decoded surface. The renderer selects the appropriate half for each eye. For live Mac conversions, the bridge reads fragmented MV-HEVC MP4 and exposes the decoded eye surfaces to the renderer from the first playable fragment. Mono and stereo 10-bit HEVC share the GPU unpacker, which runs once per decoded view.
+
 ## Build on ARM64 Linux
 
 Use Rust 1.99.1, a Linux ARM64 C toolchain with `objcopy` or `llvm-objcopy`, Bash, Make, Git, Python 3, `curl`, `patch`, `shasum`, and Godot 4.6.3. From the repository root, run the following command with the path to your Godot editor executable.
